@@ -365,4 +365,141 @@ public final class RuntimePrepareAndStartGate: @unchecked Sendable {
             throw RuntimeLifecycleError.approvalRequired([expectedKind])
         }
     }
+
+    func applyObservedTransition(
+        attemptID: String,
+        event: RuntimeObservationEvent,
+        pid: Int32?,
+        token: String?,
+        nowEpochSeconds: Int64
+    ) throws {
+        try store.withConnectionLock { _ in
+            try store.ensureAvailableForWrite()
+            try store.execute("BEGIN IMMEDIATE")
+            do {
+                let current = try fetchAttemptInTx(attemptID: attemptID)
+                let nextState = try transitionAttemptState(from: current.state, event: event)
+                let upd = try store.prepare(
+                    "UPDATE execution_attempts SET state = ?, pid = COALESCE(?, pid), process_start_token = COALESCE(?, process_start_token) WHERE attempt_id = ?"
+                )
+                defer { sqlite3_finalize(upd) }
+                try store.bindText(upd, index: 1, value: nextState.rawValue)
+                if let pid {
+                    sqlite3_bind_int(upd, 2, pid)
+                } else {
+                    sqlite3_bind_null(upd, 2)
+                }
+                if let token {
+                    try store.bindText(upd, index: 3, value: token)
+                } else {
+                    sqlite3_bind_null(upd, 3)
+                }
+                try store.bindText(upd, index: 4, value: attemptID)
+                guard sqlite3_step(upd) == SQLITE_DONE else {
+                    throw RuntimeLifecycleError.storageFailure("update attempt failed")
+                }
+
+                let updTask = try store.prepare("UPDATE tasks SET state = ? WHERE task_id = ?")
+                defer { sqlite3_finalize(updTask) }
+                try store.bindText(updTask, index: 1, value: derivedTaskState(for: nextState).rawValue)
+                try store.bindText(updTask, index: 2, value: current.taskID)
+                guard sqlite3_step(updTask) == SQLITE_DONE else {
+                    throw RuntimeLifecycleError.storageFailure("update task failed")
+                }
+
+                let ev = try store.prepare(
+                    "INSERT INTO runtime_events (attempt_id, event_id, kind, payload_json, observed_at) VALUES (?, ?, ?, '{}', ?)"
+                )
+                defer { sqlite3_finalize(ev) }
+                try store.bindText(ev, index: 1, value: attemptID)
+                try store.bindText(ev, index: 2, value: "rt-evt-\(UUID().uuidString.lowercased())")
+                try store.bindText(ev, index: 3, value: event.rawValue)
+                sqlite3_bind_int64(ev, 4, nowEpochSeconds)
+                guard sqlite3_step(ev) == SQLITE_DONE else {
+                    throw RuntimeLifecycleError.storageFailure("insert runtime_event failed")
+                }
+
+                try store.execute("COMMIT")
+            } catch {
+                _ = try? store.execute("ROLLBACK")
+                throw error
+            }
+        }
+    }
+
+    func appendRuntimeEventChunk(
+        attemptID: String,
+        eventID: String,
+        kind: String,
+        payloadJSON: String,
+        observedAt: Int64,
+        outputTruncated: Bool,
+        droppedEventsCount: Int
+    ) throws {
+        try store.withConnectionLock { _ in
+            try store.ensureAvailableForWrite()
+            try store.execute("BEGIN IMMEDIATE")
+            do {
+                let stmt = try store.prepare(
+                    "INSERT INTO runtime_events (attempt_id, event_id, kind, payload_json, observed_at) VALUES (?, ?, ?, ?, ?)"
+                )
+                defer { sqlite3_finalize(stmt) }
+                try store.bindText(stmt, index: 1, value: attemptID)
+                try store.bindText(stmt, index: 2, value: eventID)
+                try store.bindText(stmt, index: 3, value: kind)
+                try store.bindText(stmt, index: 4, value: payloadJSON)
+                sqlite3_bind_int64(stmt, 5, observedAt)
+                guard sqlite3_step(stmt) == SQLITE_DONE else {
+                    throw RuntimeLifecycleError.storageFailure("insert runtime_event failed")
+                }
+
+                let upd = try store.prepare(
+                    "UPDATE execution_attempts SET output_truncated = MAX(output_truncated, ?), dropped_events_count = MAX(dropped_events_count, ?) WHERE attempt_id = ?"
+                )
+                defer { sqlite3_finalize(upd) }
+                sqlite3_bind_int(upd, 1, outputTruncated ? 1 : 0)
+                sqlite3_bind_int(upd, 2, Int32(droppedEventsCount))
+                try store.bindText(upd, index: 3, value: attemptID)
+                guard sqlite3_step(upd) == SQLITE_DONE else {
+                    throw RuntimeLifecycleError.storageFailure("update truncation counters failed")
+                }
+                try store.execute("COMMIT")
+            } catch {
+                _ = try? store.execute("ROLLBACK")
+                throw error
+            }
+        }
+    }
+
+    func observeRuntimeEvents(attemptID: String, afterSequence: UInt64 = 0) throws -> RuntimeObservationPage {
+        let attempt = try fetchAttempt(attemptID: attemptID)
+        let events = try store.withConnectionLock { _ -> [RuntimeEventRecord] in
+            let stmt = try store.prepare(
+                "SELECT seq, attempt_id, event_id, kind, payload_json, observed_at FROM runtime_events WHERE attempt_id = ? AND seq > ? ORDER BY seq ASC"
+            )
+            defer { sqlite3_finalize(stmt) }
+            try store.bindText(stmt, index: 1, value: attemptID)
+            sqlite3_bind_int64(stmt, 2, Int64(bitPattern: afterSequence))
+            var out: [RuntimeEventRecord] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                out.append(RuntimeEventRecord(
+                    sequence: UInt64(bitPattern: sqlite3_column_int64(stmt, 0)),
+                    attemptID: store.columnText(stmt, index: 1),
+                    eventID: store.columnText(stmt, index: 2),
+                    kind: store.columnText(stmt, index: 3),
+                    payloadJSON: store.columnText(stmt, index: 4),
+                    observedAt: sqlite3_column_int64(stmt, 5)
+                ))
+            }
+            return out
+        }
+        let nextSeq = events.last?.sequence ?? afterSequence
+        return RuntimeObservationPage(
+            attempt: attempt,
+            events: events,
+            nextCursorSequence: nextSeq,
+            outputTruncated: attempt.outputTruncated,
+            droppedEventsCount: attempt.droppedEventsCount
+        )
+    }
 }
